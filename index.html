@@ -85,6 +85,10 @@ select option{background:var(--surface2);}
 .item-row .dot{width:8px;height:8px;border-radius:50%;flex-shrink:0;}
 .item-row .item-name{flex:1;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .item-row .item-sub{font-size:10px;color:var(--muted);}
+.hash-tag-group{display:flex;flex-wrap:wrap;gap:3px;margin-top:4px;}
+.htag{font-size:10px;font-family:var(--mono);padding:1px 6px;border-radius:3px;}
+.htag.also{background:rgba(59,130,246,.12);color:var(--blue);border:1px solid rgba(59,130,246,.25);}
+.htag.excl{background:rgba(255,51,51,.10);color:var(--red2);border:1px solid rgba(255,51,51,.22);}
 .item-row .del-btn{background:none;border:none;color:var(--muted2);cursor:pointer;font-size:17px;line-height:1;padding:0 2px;transition:color .15s;}
 .item-row .del-btn:hover{color:var(--red);}
 .add-form{display:flex;flex-direction:column;gap:8px;}
@@ -249,7 +253,12 @@ select option{background:var(--surface2);}
         </h2>
         <div class="item-list" id="hashtags-list"></div>
         <div class="add-form">
+          <label style="font-size:10px;font-weight:600;letter-spacing:.8px;text-transform:uppercase;color:var(--muted);">Hashtag principal</label>
           <input type="text" id="new-hash" placeholder="NomeDaHashtag (sem #)">
+          <label style="font-size:10px;font-weight:600;letter-spacing:.8px;text-transform:uppercase;color:var(--muted);margin-top:4px;">Também considerar <span style="color:var(--muted2);font-weight:400;text-transform:none;">(variações, separadas por vírgula)</span></label>
+          <input type="text" id="new-hash-also" placeholder="hashtag2, hashtag3">
+          <label style="font-size:10px;font-weight:600;letter-spacing:.8px;text-transform:uppercase;color:var(--muted);margin-top:4px;">Excluir se também tiver <span style="color:var(--muted2);font-weight:400;text-transform:none;">(separadas por vírgula)</span></label>
+          <input type="text" id="new-hash-excl" placeholder="hashtagIndesejada, outra">
           <button class="add-btn" onclick="addHashtag()">+ Adicionar hashtag</button>
         </div>
       </div>
@@ -362,10 +371,27 @@ document.querySelectorAll('.period-btn').forEach(btn=>{
 });
 
 // CADASTRO
+function parseTags(str){
+  // Converte string "tag1, tag2, #tag3" em array limpo sem # e sem espaços
+  return str.split(',').map(t=>t.trim().replace(/^#/,'')).filter(Boolean);
+}
+
 function renderHashtags(){
   const el=document.getElementById('hashtags-list');
   if(!hashtags.length){el.innerHTML='<div class="empty-list">Nenhuma hashtag cadastrada</div>';return;}
-  el.innerHTML=hashtags.map((h,i)=>`<div class="item-row"><div class="dot" style="background:${h.color}"></div><div class="item-name">#${h.name}</div><button class="del-btn" onclick="delHash(${i})">×</button></div>`).join('');
+  el.innerHTML=hashtags.map((h,i)=>{
+    const alsoTags=(h.also||[]).map(t=>`<span class="htag also">#${t}</span>`).join('');
+    const exclTags=(h.excl||[]).map(t=>`<span class="htag excl">−#${t}</span>`).join('');
+    const tagGroups=(alsoTags||exclTags)?`<div class="hash-tag-group">${alsoTags}${exclTags}</div>`:'';
+    return`<div class="item-row" style="flex-direction:column;align-items:flex-start;gap:4px;">
+      <div style="display:flex;align-items:center;gap:8px;width:100%;">
+        <div class="dot" style="background:${h.color}"></div>
+        <div class="item-name">#${h.name}</div>
+        <button class="del-btn" style="margin-left:auto;" onclick="delHash(${i})">×</button>
+      </div>
+      ${tagGroups}
+    </div>`;
+  }).join('');
 }
 function renderCanais(){
   const el=document.getElementById('canais-list');
@@ -376,8 +402,13 @@ function addHashtag(){
   const name=document.getElementById('new-hash').value.trim().replace(/^#/,'');
   if(!name)return;
   if(hashtags.find(h=>h.name.toLowerCase()===name.toLowerCase())){alert('Já cadastrada');return;}
-  hashtags.push({id:uid(),name,color:nextColor(hashtags)});ss('yt_hashtags',hashtags);renderHashtags();
+  const also=parseTags(document.getElementById('new-hash-also').value);
+  const excl=parseTags(document.getElementById('new-hash-excl').value);
+  hashtags.push({id:uid(),name,color:nextColor(hashtags),also,excl});
+  ss('yt_hashtags',hashtags);renderHashtags();
   document.getElementById('new-hash').value='';
+  document.getElementById('new-hash-also').value='';
+  document.getElementById('new-hash-excl').value='';
 }
 function delHash(i){hashtags.splice(i,1);ss('yt_hashtags',hashtags);renderHashtags();}
 function addCanal(){
@@ -439,9 +470,39 @@ async function ytStats(ids){
 }
 
 async function fetchPair(resolvedId,hash,after,logId){
-  const vids=await ytSearch(resolvedId,hash.name,after);
+  // Busca hashtag principal + variações (also), desduplicando por videoId
+  const searchTerms=[hash.name,...(hash.also||[])];
+  const seenIds=new Set();
+  let allVids=[];
+
+  for(const term of searchTerms){
+    const results=await ytSearch(resolvedId,term,after);
+    results.forEach(v=>{
+      const vid=v.id?.videoId;
+      if(vid&&!seenIds.has(vid)){seenIds.add(vid);allVids.push(v);}
+    });
+  }
+
+  // Busca stats de todos os vídeos encontrados
+  const allIds=allVids.map(v=>v.id?.videoId).filter(Boolean);
+  const stats=await ytStats(allIds);
+
+  // Aplica filtro de exclusão: remove vídeos cuja descrição/título contenha hashtag de exclusão
+  const exclTags=(hash.excl||[]).map(t=>t.toLowerCase());
+  let vids=allVids;
+  if(exclTags.length){
+    vids=allVids.filter(v=>{
+      const desc=(v.snippet?.description||'').toLowerCase();
+      const title=(v.snippet?.title||'').toLowerCase();
+      const text=title+' '+desc;
+      // Exclui se tiver QUALQUER hashtag de exclusão
+      return !exclTags.some(t=>text.includes('#'+t)||text.includes(t));
+    });
+    const removed=allVids.length-vids.length;
+    if(removed>0) logTo(logId,`${removed} post(s) excluído(s) por filtro de exclusão`,'info');
+  }
+
   const ids=vids.map(v=>v.id?.videoId).filter(Boolean);
-  const stats=await ytStats(ids);
   let views=0;ids.forEach(id=>{views+=parseInt(stats[id]?.viewCount||0);});
   logTo(logId,`#${hash.name}: ${ids.length} posts · ${fmt(views)} views`,'ok');
   return{posts:ids.length,views,vids,stats};
