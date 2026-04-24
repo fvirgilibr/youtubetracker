@@ -148,8 +148,8 @@ select option{background:var(--surface2);}
   <div class="page-inner">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:22px;gap:16px;">
       <div>
-        <h2 style="font-size:17px;font-weight:500;letter-spacing:-.3px;">Visão geral — últimos 30 dias</h2>
-        <p style="font-size:12px;color:var(--muted);margin-top:3px;">Soma de todos os canais e hashtags cadastrados</p>
+        <h2 style="font-size:17px;font-weight:500;letter-spacing:-.3px;">Visão geral — desde 1/set/2025</h2>
+        <p style="font-size:12px;color:var(--muted);margin-top:3px;">Soma de todos os canais e hashtags cadastrados · desde 1/9/2025</p>
       </div>
       <button class="run-btn" id="dash-run-btn" onclick="runDashboard()">Atualizar</button>
     </div>
@@ -231,9 +231,15 @@ select option{background:var(--surface2);}
 <!-- CADASTRO -->
 <div class="page" id="page-cadastro">
   <div class="page-inner">
-    <div style="margin-bottom:22px;">
-      <h2 style="font-size:17px;font-weight:500;letter-spacing:-.3px;">Cadastro</h2>
-      <p style="font-size:12px;color:var(--muted);margin-top:3px;">Dados salvos automaticamente no navegador</p>
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:22px;gap:16px;">
+      <div>
+        <h2 style="font-size:17px;font-weight:500;letter-spacing:-.3px;">Cadastro</h2>
+        <p style="font-size:12px;color:var(--muted);margin-top:3px;">Dados salvos automaticamente no navegador</p>
+      </div>
+      <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;">
+        <button onclick="clearVidCache()" style="background:var(--surface2);border:1px solid var(--border2);border-radius:var(--r);color:var(--muted);font-size:12px;padding:7px 14px;cursor:pointer;font-family:var(--sans);transition:all .15s;" onmouseover="this.style.borderColor='var(--red)';this.style.color='var(--red2)'" onmouseout="this.style.borderColor='var(--border2)';this.style.color='var(--muted)'">Limpar cache de vídeos</button>
+        <span id="cache-info" style="font-size:11px;color:var(--muted);font-family:var(--mono);"></span>
+      </div>
     </div>
     <div class="cad-grid">
       <div class="cad-box">
@@ -409,15 +415,15 @@ async function resolveId(handle){
 }
 
 async function ytSearch(channelId,hashtag,after,before){
-  let vids=[],token='',pages=0;
-  while(pages<5){
+  let vids=[],token='';
+  do {
     const params={part:'snippet',channelId:channelId,q:'#'+hashtag,type:'video',order:'date',maxResults:50,publishedAfter:after};
     if(before) params.publishedBefore=before;
     if(token) params.pageToken=token;
     const d=await gapiCall('search',params);
     if(d.items)vids=vids.concat(d.items);
-    token=d.nextPageToken||'';if(!token)break;pages++;
-  }
+    token=d.nextPageToken||'';
+  } while(token);
   return vids;
 }
 
@@ -452,92 +458,199 @@ const CO=(darkGrid)=>({
 });
 
 // ─── DASHBOARD ───
+// ─── CACHE PERSISTENTE ───
+// Estrutura salva no localStorage:
+// yt_vidcache: { "canalId_hashId": { savedAt: ISO, vids: [...], stats: {...} } }
+// A cada "Atualizar" busca apenas os últimos 3 dias e mescla com o cache existente.
+
+const CACHE_KEY = 'yt_vidcache';
+const REFRESH_DAYS = 3; // busca sempre os últimos N dias para atualizar
+const DATA_START = '2025-09-01T00:00:00Z';
+
+function loadVidCache(){
+  try{ return JSON.parse(localStorage.getItem(CACHE_KEY))||{}; }catch{ return {}; }
+}
+function saveVidCache(cache){
+  try{ localStorage.setItem(CACHE_KEY, JSON.stringify(cache)); }catch(e){
+    console.warn('Cache muito grande para localStorage, limpando entradas antigas...');
+    localStorage.removeItem(CACHE_KEY);
+  }
+}
+function cacheKey(canalId, hashId){ return canalId+'__'+hashId; }
+
+// Cache global em memória (para outras telas)
+let globalCache = null;
+
 async function runDashboard(){
   if(!hashtags.length||!canais.length){
     document.getElementById('dash-content').innerHTML='<div class="info-msg">Cadastre pelo menos uma hashtag e um canal na aba <strong>Cadastro</strong>.</div>';
     return;
   }
   const btn=document.getElementById('dash-run-btn');
-  btn.disabled=true;btn.textContent='Buscando...';
-  clearLog('dash-log');document.getElementById('dash-errors').innerHTML='';
+  btn.disabled=true; btn.textContent='Buscando...';
+  clearLog('dash-log'); document.getElementById('dash-errors').innerHTML='';
   document.getElementById('dash-content').innerHTML=`<div style="display:flex;align-items:center;gap:12px;padding:40px 0;"><div class="spinner"></div><span style="font-size:13px;color:var(--muted);">Consultando YouTube API...</span></div>`;
 
-  const after30=new Date(Date.now()-30*864e5).toISOString();
+  const vidCache = loadVidCache();
+  const now = Date.now();
+  const refreshAfter = new Date(now - REFRESH_DAYS*864e5).toISOString();
 
   // Resolve channel IDs
   const rids={};
-  for(const c of canais){try{rids[c.id]=await resolveId(c.channelId);logTo('dash-log',`Canal "${c.name}" OK`,'ok');}catch(e){logTo('dash-log',`"${c.name}": ${e.message}`,'err');}}
+  for(const c of canais){
+    try{ rids[c.id]=await resolveId(c.channelId); logTo('dash-log',`Canal "${c.name}" OK`,'ok'); }
+    catch(e){ logTo('dash-log',`"${c.name}": ${e.message}`,'err'); }
+  }
 
-  // 4 weekly buckets for charts
-  const wLabels=['Sem -3','Sem -2','Sem -1','Esta sem'];
-  const wAfters=[3,2,1,0].map(w=>new Date(Date.now()-(w+1)*7*864e5).toISOString());
-  const wBefores=[3,2,1,0].map(w=>new Date(Date.now()-w*7*864e5).toISOString());
-
-  let totPosts=0,totViews=0;
-  const hBreak={},cBreak={};
-  const hWPosts={},hWViews={};
-  hashtags.forEach(h=>{hBreak[h.id]={posts:0,views:0};hWPosts[h.id]=[0,0,0,0];hWViews[h.id]=[0,0,0,0];});
-  canais.forEach(c=>{cBreak[c.id]={posts:0,views:0};});
+  const videoData={};
 
   for(const c of canais){
-    const rid=rids[c.id];if(!rid)continue;
+    const rid=rids[c.id]; if(!rid) continue;
+    videoData[c.id]={};
     for(const h of hashtags){
+      const ck = cacheKey(c.id, h.id);
+      const cached = vidCache[ck];
+
+      // Decide o que buscar:
+      // - Se não tem cache: busca tudo desde DATA_START
+      // - Se tem cache: busca só os últimos REFRESH_DAYS dias
+      const fetchAfter = cached ? refreshAfter : DATA_START;
+      const label = cached
+        ? `#${h.name} em "${c.name}" (últimos ${REFRESH_DAYS} dias)...`
+        : `#${h.name} em "${c.name}" (busca completa)...`;
+
       try{
-        const r=await fetchPair(rid,h,after30,'dash-log');
-        totPosts+=r.posts;totViews+=r.views;
-        hBreak[h.id].posts+=r.posts;hBreak[h.id].views+=r.views;
-        cBreak[c.id].posts+=r.posts;cBreak[c.id].views+=r.views;
-        // Calcula semanas a partir dos vídeos já buscados (sem chamadas extras)
-        const now=Date.now();
-        r.vids.forEach(v=>{
-          const vid=v.id?.videoId;
-          const pub=new Date(v.snippet?.publishedAt||0).getTime();
-          const daysAgo=Math.floor((now-pub)/864e5);
-          const w=daysAgo<7?3:daysAgo<14?2:daysAgo<21?1:0;
-          if(w>=0){
-            hWPosts[h.id][w]++;
-            hWViews[h.id][w]+=parseInt(r.stats[vid]?.viewCount||0);
-          }
-        });
-      }catch(e){logTo('dash-log',`Erro: ${e.message}`,'err');}
+        logTo('dash-log', label, 'info');
+        const newVids = await ytSearch(rid, h.name, fetchAfter);
+        const newIds = newVids.map(v=>v.id?.videoId).filter(Boolean);
+        const newStats = await ytStats(newIds);
+        logTo('dash-log', `${newIds.length} posts novos encontrados`, 'ok');
+
+        let mergedVids, mergedStats;
+
+        if(cached){
+          // Remove vídeos antigos que já estão no período novo (evita duplicatas)
+          const newIdSet = new Set(newIds);
+          const oldVids = (cached.vids||[]).filter(v=>{
+            const vid = v.id?.videoId;
+            if(newIdSet.has(vid)) return false; // substituído pelo novo
+            // Mantém apenas se está fora da janela de refresh (mais antigo)
+            const pub = new Date(v.snippet?.publishedAt||0).getTime();
+            return pub < now - REFRESH_DAYS*864e5;
+          });
+          mergedVids = [...oldVids, ...newVids];
+          mergedStats = {...(cached.stats||{}), ...newStats};
+          logTo('dash-log', `Total após merge: ${mergedVids.length} posts`, 'ok');
+        } else {
+          mergedVids = newVids;
+          mergedStats = newStats;
+        }
+
+        // Salva no cache persistente
+        vidCache[ck] = { savedAt: new Date().toISOString(), vids: mergedVids, stats: mergedStats };
+
+        const posts = mergedVids.length;
+        let views = 0;
+        mergedVids.forEach(v=>{ views+=parseInt(mergedStats[v.id?.videoId]?.viewCount||0); });
+        videoData[c.id][h.id] = { posts, views, vids: mergedVids, stats: mergedStats };
+
+      }catch(e){ logTo('dash-log',`Erro: ${e.message}`,'err'); }
     }
   }
 
-  renderDash(totPosts,totViews,hBreak,cBreak,hWPosts,hWViews,wLabels);
-  btn.disabled=false;btn.textContent='Atualizar';
+  // Persiste cache atualizado
+  saveVidCache(vidCache);
+  logTo('dash-log', 'Cache salvo no navegador ✓', 'ok');
+
+  // Monta métricas para o dashboard
+  const D=30;
+  const dLabels=[];
+  for(let i=D-1;i>=0;i--){
+    dLabels.push(new Date(now-i*864e5).toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit'}));
+  }
+  let totPosts=0, totViews=0;
+  const hBreak={}, cBreak={}, hDPosts={}, hDViews={};
+  hashtags.forEach(h=>{ hBreak[h.id]={posts:0,views:0}; hDPosts[h.id]=Array(D).fill(0); hDViews[h.id]=Array(D).fill(0); });
+  canais.forEach(c=>{ cBreak[c.id]={posts:0,views:0}; });
+
+  for(const c of canais){
+    if(!videoData[c.id]) continue;
+    for(const h of hashtags){
+      const r=videoData[c.id][h.id]; if(!r) continue;
+      totPosts+=r.posts; totViews+=r.views;
+      hBreak[h.id].posts+=r.posts; hBreak[h.id].views+=r.views;
+      cBreak[c.id].posts+=r.posts; cBreak[c.id].views+=r.views;
+      r.vids.forEach(v=>{
+        const vid=v.id?.videoId;
+        const pub=new Date(v.snippet?.publishedAt||0).getTime();
+        const daysAgo=Math.floor((now-pub)/864e5);
+        const bi=D-1-daysAgo;
+        if(bi>=0&&bi<D){ hDPosts[h.id][bi]++; hDViews[h.id][bi]+=parseInt(r.stats[vid]?.viewCount||0); }
+      });
+    }
+  }
+
+  globalCache={videoData, rids, after30: DATA_START};
+  populateEvoFromCache();
+  populateDiaDiaFromCache();
+
+  renderDash(totPosts,totViews,hBreak,cBreak,hDPosts,hDViews,dLabels);
+  btn.disabled=false; btn.textContent='Atualizar';
   document.getElementById('last-run').textContent=new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});
 }
 
-function renderDash(totPosts,totViews,hBreak,cBreak,hWPosts,hWViews,wLabels){
+function renderDash(totPosts,totViews,hBreak,cBreak,hDPosts,hDViews,dLabels){
   Object.values(dashCharts).forEach(c=>{try{c.destroy();}catch{}});dashCharts={};
 
-  const pDS=hashtags.map(h=>({label:'#'+h.name,data:hWPosts[h.id]||[0,0,0,0],borderColor:h.color,backgroundColor:h.color+'20',tension:.35,fill:true,pointRadius:4,pointHoverRadius:6}));
-  const vDS=hashtags.map(h=>({label:'#'+h.name,data:hWViews[h.id]||[0,0,0,0],borderColor:h.color,backgroundColor:h.color+'20',tension:.35,fill:true,pointRadius:4,pointHoverRadius:6}));
+  const pDS=hashtags.map(h=>({label:'#'+h.name,data:hDPosts[h.id]||[],borderColor:h.color,backgroundColor:h.color+'18',tension:.4,fill:true,pointRadius:0,pointHoverRadius:5,borderWidth:2}));
+  const vDS=hashtags.map(h=>({label:'#'+h.name,data:hDViews[h.id]||[],borderColor:h.color,backgroundColor:h.color+'18',tension:.4,fill:true,pointRadius:0,pointHoverRadius:5,borderWidth:2}));
 
   const hRows=hashtags.map(h=>`<tr><td><span class="tbadge" style="background:${h.color}18;color:${h.color};border:1px solid ${h.color}33;">#${h.name}</span></td><td class="mono">${fmt(hBreak[h.id]?.posts)}</td><td class="mono" style="color:var(--green)">${fmt(hBreak[h.id]?.views)}</td></tr>`).join('');
   const cRows=canais.map(c=>`<tr><td><div style="display:flex;align-items:center;gap:8px;"><div style="width:22px;height:22px;border-radius:50%;background:${c.color};display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:700;color:white;flex-shrink:0;">${initials(c.name)}</div>${c.name}</div></td><td class="mono">${fmt(cBreak[c.id]?.posts)}</td><td class="mono" style="color:var(--green)">${fmt(cBreak[c.id]?.views)}</td></tr>`).join('');
 
   document.getElementById('dash-content').innerHTML=`
     <div class="stat-grid">
-      <div class="stat-card"><div class="sc-label">Posts totais</div><div class="sc-val red">${fmt(totPosts)}</div><div class="sc-sub">últimos 30 dias</div></div>
+      <div class="stat-card"><div class="sc-label">Posts totais</div><div class="sc-val red">${fmt(totPosts)}</div><div class="sc-sub">desde 1/set/2025</div></div>
       <div class="stat-card"><div class="sc-label">Views totais</div><div class="sc-val green">${fmt(totViews)}</div><div class="sc-sub">soma dos vídeos</div></div>
       <div class="stat-card"><div class="sc-label">Hashtags</div><div class="sc-val blue">${hashtags.length}</div><div class="sc-sub">monitoradas</div></div>
       <div class="stat-card"><div class="sc-label">Canais</div><div class="sc-val yellow">${canais.length}</div><div class="sc-sub">monitorados</div></div>
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px;">
-      <div class="chart-box"><h3>Posts por semana</h3><div class="chart-wrap"><canvas id="dc-posts"></canvas></div></div>
-      <div class="chart-box"><h3>Views por semana</h3><div class="chart-wrap"><canvas id="dc-views"></canvas></div></div>
+      <div class="chart-box"><h3>Posts — últimos 30 dias</h3><div class="chart-wrap" style="height:220px;"><canvas id="dc-posts"></canvas></div></div>
+      <div class="chart-box"><h3>Views — últimos 30 dias</h3><div class="chart-wrap" style="height:220px;"><canvas id="dc-views"></canvas></div></div>
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
       <div class="table-wrap"><div class="table-title">Por hashtag</div><table class="rt"><thead><tr><th>Hashtag</th><th>Posts</th><th>Views</th></tr></thead><tbody>${hRows}</tbody></table></div>
       <div class="table-wrap"><div class="table-title">Por canal</div><table class="rt"><thead><tr><th>Canal</th><th>Posts</th><th>Views</th></tr></thead><tbody>${cRows}</tbody></table></div>
     </div>`;
 
-  dashCharts.p=new Chart(document.getElementById('dc-posts'),{type:'line',data:{labels:wLabels,datasets:pDS},options:CO()});
-  dashCharts.v=new Chart(document.getElementById('dc-views'),{type:'line',data:{labels:wLabels,datasets:vDS},options:CO()});
+  const coDaily={
+    responsive:true,maintainAspectRatio:false,
+    interaction:{mode:'index',intersect:false},
+    plugins:{legend:{display:hashtags.length>1,labels:{color:'#7a8494',font:{size:11},boxWidth:10,padding:12}},
+      tooltip:{callbacks:{title:items=>'📅 '+items[0].label}}},
+    scales:{
+      x:{ticks:{color:'#7a8494',font:{size:9},maxRotation:45,autoSkip:true,maxTicksLimit:15},grid:{color:'rgba(255,255,255,0.03)'},border:{color:'rgba(255,255,255,0.07)'}},
+      y:{ticks:{color:'#7a8494',font:{size:10}},grid:{color:'rgba(255,255,255,0.04)'},border:{color:'rgba(255,255,255,0.07)'},beginAtZero:true}
+    }
+  };
+
+  dashCharts.p=new Chart(document.getElementById('dc-posts'),{type:'line',data:{labels:dLabels,datasets:pDS},options:coDaily});
+  dashCharts.v=new Chart(document.getElementById('dc-views'),{type:'line',data:{labels:dLabels,datasets:vDS},options:coDaily});
 }
 
 // ─── EVOLUÇÃO ───
+function populateEvoFromCache(){
+  if(!globalCache) return;
+  const selH=hashtags;
+  const selC=canais;
+  const evoDaysCache=Math.ceil((Date.now()-new Date('2025-09-01').getTime())/864e5);
+  _computeAndRenderEvo(selH,selC,evoDaysCache,globalCache.videoData,null);
+  // Marca como populado com indicador visual
+  document.getElementById('evo-content').insertAdjacentHTML('afterbegin',
+    '<div class="info-msg" style="margin-bottom:16px;">Dados carregados do Dashboard. Use os filtros e <strong>Buscar</strong> para refinar.</div>');
+}
+
 async function runEvolucao(){
   const selHIds=getMS('ms-hash');
   const selCIds=getMS('ms-ch');
@@ -545,51 +658,71 @@ async function runEvolucao(){
   const selC=canais.filter(c=>selCIds.includes(c.id));
   if(!selH.length||!selC.length){document.getElementById('evo-content').innerHTML='<div class="info-msg">Selecione pelo menos uma hashtag e um canal.</div>';return;}
 
+  // Se o cache cobre os canais/hashtags selecionados e período, usa direto
+  const cacheCoversAll = globalCache &&
+    selH.every(h=>canais.some(c=>globalCache.videoData[c.id]?.[h.id])) &&
+    selC.every(c=>globalCache.videoData[c.id]);
+
+  if(cacheCoversAll && evoDays >= Math.ceil((Date.now()-new Date('2025-09-01').getTime())/864e5)){
+    _computeAndRenderEvo(selH,selC,evoDays,globalCache.videoData,null);
+    return;
+  }
+
   const btn=document.getElementById('evo-run-btn');btn.disabled=true;btn.textContent='Buscando...';
   clearLog('evo-log');document.getElementById('evo-errors').innerHTML='';
   document.getElementById('evo-content').innerHTML=`<div style="display:flex;align-items:center;gap:12px;padding:40px 0;"><div class="spinner"></div><span style="font-size:13px;color:var(--muted);">Consultando YouTube API...</span></div>`;
 
   const after=new Date(Date.now()-evoDays*864e5).toISOString();
-
   const rids={};
-  for(const c of selC){try{rids[c.id]=await resolveId(c.channelId);logTo('evo-log',`"${c.name}" resolvido`,'ok');}catch(e){logTo('evo-log',`"${c.name}": ${e.message}`,'err');}}
+  for(const c of selC){try{rids[c.id]=await resolveId(c.channelId);logTo('evo-log',`"${c.name}" OK`,'ok');}catch(e){logTo('evo-log',`"${c.name}": ${e.message}`,'err');}}
 
-  // Buckets
-  const bSize=evoDays<=14?1:evoDays<=60?7:30;
-  const nBuckets=Math.ceil(evoDays/bSize);
-  const bLabels=[];
-  for(let i=nBuckets-1;i>=0;i--){
-    const d=new Date(Date.now()-i*bSize*864e5);
-    bLabels.push(d.toLocaleDateString('pt-BR',bSize===1?{day:'2-digit',month:'2-digit'}:bSize===7?{day:'2-digit',month:'2-digit'}:{month:'short',year:'2-digit'}));
-  }
-
-  const hTP={},hTV={},hBP={},hBV={};
-  selH.forEach(h=>{hTP[h.id]=0;hTV[h.id]=0;hBP[h.id]=Array(nBuckets).fill(0);hBV[h.id]=Array(nBuckets).fill(0);});
-  const crossTable={};
-
+  const videoData={};
   for(const c of selC){
     const rid=rids[c.id];if(!rid)continue;
+    videoData[c.id]={};
     for(const h of selH){
       try{
         const r=await fetchPair(rid,h,after,'evo-log');
-        hTP[h.id]+=r.posts;hTV[h.id]+=r.views;
-        crossTable[`${c.id}_${h.id}`]={canal:c,hash:h,posts:r.posts,views:r.views};
-        // Bucket by date
-        const now=Date.now();
-        r.vids.forEach(v=>{
-          const pub=new Date(v.snippet?.publishedAt||0).getTime();
-          const bi=nBuckets-1-Math.floor((now-pub)/(bSize*864e5));
-          if(bi>=0&&bi<nBuckets){
-            hBP[h.id][bi]++;
-            hBV[h.id][bi]+=parseInt(r.stats[v.id?.videoId]?.viewCount||0);
-          }
-        });
+        videoData[c.id][h.id]=r;
       }catch(e){logTo('evo-log',`Erro: ${e.message}`,'err');}
     }
   }
 
-  renderEvo(selH,selC,hTP,hTV,hBP,hBV,bLabels,crossTable);
+  _computeAndRenderEvo(selH,selC,evoDays,videoData,null);
   btn.disabled=false;btn.textContent='Buscar';
+}
+
+function _computeAndRenderEvo(selH,selC,days,videoData,logId){
+  const bSize=days<=14?1:days<=60?7:30;
+  const nBuckets=Math.ceil(days/bSize);
+  const bLabels=[];
+  for(let i=nBuckets-1;i>=0;i--){
+    const d=new Date(Date.now()-i*bSize*864e5);
+    bLabels.push(d.toLocaleDateString('pt-BR',bSize===1||bSize===7?{day:'2-digit',month:'2-digit'}:{month:'short',year:'2-digit'}));
+  }
+  const hTP={},hTV={},hBP={},hBV={},crossTable={};
+  selH.forEach(h=>{hTP[h.id]=0;hTV[h.id]=0;hBP[h.id]=Array(nBuckets).fill(0);hBV[h.id]=Array(nBuckets).fill(0);});
+  const now=Date.now();
+  const cutoff=now-days*864e5;
+  for(const c of selC){
+    if(!videoData[c.id]) continue;
+    for(const h of selH){
+      const r=videoData[c.id][h.id];if(!r)continue;
+      r.vids.forEach(v=>{
+        const pub=new Date(v.snippet?.publishedAt||0).getTime();
+        if(pub<cutoff) return;
+        const vid=v.id?.videoId;
+        const views=parseInt(r.stats[vid]?.viewCount||0);
+        hTP[h.id]++;hTV[h.id]+=views;
+        crossTable[c.id+'_'+h.id]=crossTable[c.id+'_'+h.id]||{canal:c,hash:h,posts:0,views:0};
+        crossTable[c.id+'_'+h.id].posts++;
+        crossTable[c.id+'_'+h.id].views+=views;
+        const bi=nBuckets-1-Math.floor((now-pub)/(bSize*864e5));
+        if(bi>=0&&bi<nBuckets){hBP[h.id][bi]++;hBV[h.id][bi]+=views;}
+      });
+    }
+  }
+  renderEvo(selH,selC,hTP,hTV,hBP,hBV,bLabels,crossTable);
 }
 
 function renderEvo(selH,selC,hTP,hTV,hBP,hBV,labels,cross){
@@ -642,13 +775,23 @@ function buildDDFilters(){
   buildMS('ms-dd-ch', canais);
 }
 
+// Popula Dia a Dia a partir do cache do dashboard
+function populateDiaDiaFromCache(){
+  if(!globalCache) return;
+  _computeAndRenderDiaDia(hashtags, canais, ddDays, globalCache.videoData, true);
+}
+
 async function runDiaDia(){
   const selHIds=getMS('ms-dd-hash');
-  const selCIds=getMS('ms-dd-ch');
   const selH=hashtags.filter(h=>selHIds.includes(h.id));
-  const selC=canais.filter(c=>selCIds.includes(c.id));
-  if(!selH.length||!selC.length){
-    document.getElementById('dd-content').innerHTML='<div class="info-msg">Selecione pelo menos uma hashtag e um canal.</div>';
+  if(!selH.length){
+    document.getElementById('dd-content').innerHTML='<div class="info-msg">Selecione pelo menos uma hashtag.</div>';
+    return;
+  }
+
+  // Se tem cache e cobre as hashtags selecionadas, usa direto
+  if(globalCache && selH.every(h=>canais.some(c=>globalCache.videoData[c.id]?.[h.id]))){
+    _computeAndRenderDiaDia(selH, canais, ddDays, globalCache.videoData, false);
     return;
   }
 
@@ -658,120 +801,171 @@ async function runDiaDia(){
   document.getElementById('dd-content').innerHTML=`<div style="display:flex;align-items:center;gap:12px;padding:40px 0;"><div class="spinner"></div><span style="font-size:13px;color:var(--muted);">Consultando YouTube API...</span></div>`;
 
   const after=new Date(Date.now()-ddDays*864e5).toISOString();
-
-  // Resolve IDs
   const rids={};
-  for(const c of selC){
+  for(const c of canais){
     try{rids[c.id]=await resolveId(c.channelId);logTo('dd-log',`"${c.name}" OK`,'ok');}
     catch(e){logTo('dd-log',`"${c.name}": ${e.message}`,'err');}
   }
 
-  // Coleta: monta mapa dia -> {posts, views}
-  // Chave: YYYY-MM-DD
-  const dayMap={};
-
-  // Gera todas as datas do período (do mais antigo ao mais recente)
-  for(let d=ddDays-1;d>=0;d--){
-    const dt=new Date(Date.now()-d*864e5);
-    const key=dt.toISOString().slice(0,10);
-    dayMap[key]={posts:0, views:0};
-  }
-
-  for(const c of selC){
+  const videoData={};
+  for(const c of canais){
     const rid=rids[c.id]; if(!rid) continue;
+    videoData[c.id]={};
     for(const h of selH){
       try{
-        logTo('dd-log',`Buscando #${h.name} em "${c.name}"...`,'info');
+        logTo('dd-log',`#${h.name} em "${c.name}"...`,'info');
         const vids=await ytSearch(rid, h.name, after);
         const ids=vids.map(v=>v.id?.videoId).filter(Boolean);
         const stats=await ytStats(ids);
-        logTo('dd-log',`${ids.length} posts encontrados`,'ok');
-
-        vids.forEach(v=>{
-          const vid=v.id?.videoId;
-          const pub=v.snippet?.publishedAt||'';
-          const key=pub.slice(0,10);
-          if(!key||!dayMap[key]) return;
-          dayMap[key].posts++;
-          dayMap[key].views+=parseInt(stats[vid]?.viewCount||0);
-        });
+        videoData[c.id][h.id]={vids,stats,posts:ids.length};
+        logTo('dd-log',`${ids.length} posts`,'ok');
       }catch(e){logTo('dd-log',`Erro: ${e.message}`,'err');}
     }
   }
 
-  renderDiaDia(dayMap, selH, selC);
+  _computeAndRenderDiaDia(selH, canais, ddDays, videoData, false);
   btn.disabled=false; btn.textContent='Buscar';
 }
 
-function renderDiaDia(dayMap, selH, selC){
-  const days=Object.keys(dayMap).sort();
-  let totPosts=0, totViews=0, maxViews=0, maxPosts=0;
-  days.forEach(d=>{
-    totPosts+=dayMap[d].posts;
-    totViews+=dayMap[d].views;
-    if(dayMap[d].views>maxViews) maxViews=dayMap[d].views;
-    if(dayMap[d].posts>maxPosts) maxPosts=dayMap[d].posts;
+function _computeAndRenderDiaDia(selH, selC, days, videoData, fromCache){
+  const now=Date.now();
+  const cutoff=now-days*864e5;
+
+  // dayMap[YYYY-MM-DD][hashId] = {posts, views}
+  const dayMap={};
+  for(let d=days-1;d>=0;d--){
+    const key=new Date(now-d*864e5).toISOString().slice(0,10);
+    dayMap[key]={};
+    selH.forEach(h=>{dayMap[key][h.id]={posts:0,views:0};});
+  }
+
+  for(const c of selC){
+    if(!videoData[c.id]) continue;
+    for(const h of selH){
+      const r=videoData[c.id][h.id]; if(!r) continue;
+      r.vids.forEach(v=>{
+        const pub=v.snippet?.publishedAt||'';
+        const pubMs=new Date(pub).getTime();
+        if(pubMs<cutoff) return;
+        const key=pub.slice(0,10);
+        if(!dayMap[key]) return;
+        const vid=v.id?.videoId;
+        dayMap[key][h.id].posts++;
+        dayMap[key][h.id].views+=parseInt(r.stats[vid]?.viewCount||0);
+      });
+    }
+  }
+
+  renderDiaDia(dayMap, selH, days, fromCache);
+}
+
+function renderDiaDia(dayMap, selH, days, fromCache){
+  const sortedDays=Object.keys(dayMap).sort();
+
+  // Totais por hashtag
+  const hTotPosts={}, hTotViews={}, hMaxViews={};
+  selH.forEach(h=>{hTotPosts[h.id]=0;hTotViews[h.id]=0;hMaxViews[h.id]=0;});
+  sortedDays.forEach(d=>{
+    selH.forEach(h=>{
+      hTotPosts[h.id]+=dayMap[d][h.id].posts;
+      hTotViews[h.id]+=dayMap[d][h.id].views;
+      if(dayMap[d][h.id].views>hMaxViews[h.id]) hMaxViews[h.id]=dayMap[d][h.id].views;
+    });
   });
+  const totPosts=selH.reduce((s,h)=>s+hTotPosts[h.id],0);
+  const totViews=selH.reduce((s,h)=>s+hTotViews[h.id],0);
 
   function bar(val, max, color){
-    const pct=max>0?Math.round((val/max)*100):0;
-    return `<div style="display:flex;align-items:center;gap:8px;">
-      <div style="flex:1;height:4px;background:var(--surface3);border-radius:2px;min-width:60px;">
-        <div style="width:${pct}%;height:4px;background:${color};border-radius:2px;transition:width .3s;"></div>
+    const pct=max>0?Math.min(100,Math.round((val/max)*100)):0;
+    return `<div style="display:flex;align-items:center;gap:6px;">
+      <div style="flex:1;height:3px;background:var(--surface3);border-radius:2px;min-width:40px;">
+        <div style="width:${pct}%;height:3px;background:${color};border-radius:2px;"></div>
       </div>
-      <span class="mono" style="font-size:12px;min-width:48px;text-align:right;">${fmt(val)}</span>
+      <span class="mono" style="font-size:11px;min-width:40px;text-align:right;color:${color};">${fmt(val)}</span>
     </div>`;
   }
 
-  const rows=days.slice().reverse().map((d,i)=>{
+  // Colunas: Data | [por hashtag: Posts / Views]
+  const thHash=selH.map(h=>`<th colspan="2" style="text-align:center;"><span style="color:${h.color};">#${h.name}</span></th>`).join('');
+  const thSub=selH.map(()=>`<th style="font-size:9px;">Posts</th><th style="font-size:9px;">Views</th>`).join('');
+
+  const rows=sortedDays.slice().reverse().map(d=>{
     const dt=new Date(d+'T12:00:00');
-    const diaSemana=dt.toLocaleDateString('pt-BR',{weekday:'short'});
-    const dataFmt=dt.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'2-digit'});
+    const ds=dt.toLocaleDateString('pt-BR',{weekday:'short'});
+    const df=dt.toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',year:'2-digit'});
     const isHoje=d===new Date().toISOString().slice(0,10);
-    const isWeekend=dt.getDay()===0||dt.getDay()===6;
-    const rowStyle=isHoje?'background:rgba(255,51,51,0.05);':'';
-    const dateStyle=isHoje?'color:var(--red2);font-weight:500;':'';
-    const dsStyle=isWeekend?'color:var(--yellow);':'color:var(--muted);';
-    return`<tr style="${rowStyle}">
-      <td style="padding:11px 14px;">
-        <span style="font-size:10px;${dsStyle}font-weight:500;text-transform:uppercase;letter-spacing:.5px;margin-right:8px;">${diaSemana}</span>
-        <span class="mono" style="font-size:13px;${dateStyle}">${dataFmt}</span>
-        ${isHoje?'<span style="font-size:9px;background:var(--redbg);color:var(--red2);border:1px solid rgba(255,51,51,.3);border-radius:3px;padding:1px 5px;margin-left:6px;font-weight:600;">HOJE</span>':''}
+    const isWE=dt.getDay()===0||dt.getDay()===6;
+    const rStyle=isHoje?'background:rgba(255,51,51,0.05);':'';
+    const dStyle=isHoje?'color:var(--red2);font-weight:500;':'';
+    const dsStyle=isWE?'color:var(--yellow);':'color:var(--muted);';
+
+    const cells=selH.map(h=>{
+      const {posts,views}=dayMap[d][h.id];
+      return `<td style="padding:9px 12px;">${bar(posts,hTotPosts[h.id]||1,h.color)}</td>
+              <td style="padding:9px 12px;">${bar(views,hMaxViews[h.id]||1,'var(--green)')}</td>`;
+    }).join('');
+
+    return `<tr style="${rStyle}">
+      <td style="padding:9px 14px;white-space:nowrap;">
+        <span style="font-size:10px;${dsStyle}font-weight:500;text-transform:uppercase;letter-spacing:.5px;margin-right:7px;">${ds}</span>
+        <span class="mono" style="font-size:12px;${dStyle}">${df}</span>
+        ${isHoje?'<span style="font-size:9px;background:var(--redbg);color:var(--red2);border:1px solid rgba(255,51,51,.3);border-radius:3px;padding:1px 5px;margin-left:5px;font-weight:600;">HOJE</span>':''}
       </td>
-      <td style="padding:11px 14px;">${bar(dayMap[d].views, maxViews, 'var(--green)')}</td>
-      <td style="padding:11px 14px;">${bar(dayMap[d].posts, maxPosts, 'var(--red2)')}</td>
+      ${cells}
     </tr>`;
   }).join('');
 
-  const hashTags=selH.map(h=>`<span style="background:${h.color}18;color:${h.color};border:1px solid ${h.color}33;padding:2px 7px;border-radius:4px;font-size:11px;font-family:var(--mono);">#${h.name}</span>`).join(' ');
-  const canalTags=selC.map(c=>`<span style="background:${c.color}18;color:${c.color};border:1px solid ${c.color}33;padding:2px 7px;border-radius:4px;font-size:11px;">${c.name}</span>`).join(' ');
+  const sumCards=selH.map(h=>`
+    <div class="stat-card">
+      <div class="sc-label" style="display:flex;align-items:center;gap:5px;">
+        <span style="width:7px;height:7px;border-radius:50%;background:${h.color};flex-shrink:0;"></span>#${h.name}
+      </div>
+      <div class="sc-val" style="color:${h.color};font-size:22px;">${fmt(hTotPosts[h.id])}</div>
+      <div class="sc-sub">${fmt(hTotViews[h.id])} views</div>
+    </div>`).join('');
+
+  const cacheNote = fromCache
+    ? '<div class="info-msg" style="margin-bottom:14px;">Exibindo dados do Dashboard (desde 1/9/2025). Use os filtros e <strong>Buscar</strong> para um período específico.</div>'
+    : '';
 
   document.getElementById('dd-content').innerHTML=`
-    <div class="stat-grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr));margin-bottom:20px;">
-      <div class="stat-card"><div class="sc-label">Posts totais</div><div class="sc-val red">${fmt(totPosts)}</div><div class="sc-sub">${ddDays} dias</div></div>
-      <div class="stat-card"><div class="sc-label">Views totais</div><div class="sc-val green">${fmt(totViews)}</div><div class="sc-sub">soma dos vídeos</div></div>
-      <div class="stat-card"><div class="sc-label">Média diária</div><div class="sc-val blue">${fmt(Math.round(totPosts/ddDays))}</div><div class="sc-sub">posts/dia</div></div>
-      <div class="stat-card"><div class="sc-label">Pico de views</div><div class="sc-val yellow">${fmt(maxViews)}</div><div class="sc-sub">em um único dia</div></div>
+    ${cacheNote}
+    <div class="stat-grid" style="margin-bottom:20px;">${sumCards}
+      <div class="stat-card"><div class="sc-label">Total geral</div><div class="sc-val red">${fmt(totPosts)}</div><div class="sc-sub">${fmt(totViews)} views</div></div>
+      <div class="stat-card"><div class="sc-label">Média/dia</div><div class="sc-val blue">${fmt(Math.round(totPosts/days))}</div><div class="sc-sub">posts por dia</div></div>
     </div>
-
-    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px;">${hashTags} ${canalTags}</div>
-
     <div class="table-wrap">
       <div class="table-title" style="justify-content:space-between;">
-        <span>Dados diários — do mais recente ao mais antigo</span>
-        <span style="font-size:10px;color:var(--muted2);font-weight:400;">${days.length} dias</span>
+        <span>Posts e views por dia · por hashtag</span>
+        <span style="font-size:10px;color:var(--muted2);font-weight:400;">${sortedDays.length} dias</span>
       </div>
       <table class="rt">
         <thead>
-          <tr>
-            <th style="width:200px;">Data</th>
-            <th>Views</th>
-            <th>Posts</th>
-          </tr>
+          <tr><th rowspan="2" style="width:160px;">Data</th>${thHash}</tr>
+          <tr>${thSub}</tr>
         </thead>
         <tbody>${rows}</tbody>
       </table>
     </div>`;
+}
+
+function clearVidCache(){
+  if(!confirm('Limpar o cache de vídeos? Na próxima atualização todos os dados serão buscados do zero.')) return;
+  localStorage.removeItem(CACHE_KEY);
+  globalCache=null;
+  document.getElementById('cache-info').textContent='Cache limpo.';
+  setTimeout(()=>document.getElementById('cache-info').textContent=getCacheInfo(),2000);
+}
+
+function getCacheInfo(){
+  const cache=loadVidCache();
+  const keys=Object.keys(cache);
+  if(!keys.length) return 'Sem cache salvo';
+  const dates=keys.map(k=>cache[k].savedAt).filter(Boolean).sort();
+  const last=dates[dates.length-1];
+  const totalVids=keys.reduce((s,k)=>s+(cache[k].vids||[]).length,0);
+  const lastFmt=last?new Date(last).toLocaleDateString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'—';
+  return `${keys.length} combinações · ${totalVids.toLocaleString('pt-BR')} vídeos · atualizado ${lastFmt}`;
 }
 
 // INIT
@@ -779,6 +973,9 @@ renderHashtags();
 renderCanais();
 buildFilters();
 buildDDFilters();
+// Mostra info do cache na tela de cadastro
+const cacheInfoEl=document.getElementById('cache-info');
+if(cacheInfoEl) cacheInfoEl.textContent=getCacheInfo();
 </script>
 </body>
 </html>
